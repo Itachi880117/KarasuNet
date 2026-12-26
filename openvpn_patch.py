@@ -41,6 +41,7 @@ FetchContent_Declare(mbedtls GIT_REPOSITORY https://github.com/Mbed-TLS/mbedtls.
 FetchContent_MakeAvailable(mbedtls)
 
 add_library(karasuovpn SHARED ovpn_jni.cpp
+  ${openvpn3_SOURCE_DIR}/openvpn/crypto/data_epoch.cpp
   ${lz4_SOURCE_DIR}/lib/lz4.c)
 target_include_directories(karasuovpn PRIVATE
   ${openvpn3_SOURCE_DIR} ${asio_SOURCE_DIR}/asio/include ${lz4_SOURCE_DIR}/lib)
