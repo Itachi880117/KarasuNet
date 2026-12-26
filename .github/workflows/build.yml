@@ -31,6 +31,12 @@ jobs:
           distribution: temurin
           java-version: 21
 
+      # patches first: a broken patch now fails in seconds, not after the native builds
+      - name: Apply KarasuNet design, name, logo and OpenVPN
+        run: |
+          python3 me/patch.py app
+          python3 me/openvpn_patch.py app
+
       - name: Build tunnel library
         working-directory: app
         run: |
@@ -69,17 +75,22 @@ jobs:
             git push
           fi
 
-      - name: Apply KarasuNet design, name and logo
-        run: python3 me/patch.py app
-
       - name: Build APK
         working-directory: app/V2rayNG
         env:
           PASS: ${{ secrets.SIGN_PASS }}
         run: |
+          set -o pipefail
           echo "sdk.dir=$ANDROID_HOME" > local.properties
           chmod +x gradlew
-          ./gradlew assemblePlaystoreRelease -Pandroid.injected.signing.store.file="$GITHUB_WORKSPACE/me/karasu.p12" -Pandroid.injected.signing.store.password="$PASS" -Pandroid.injected.signing.key.alias=karasu -Pandroid.injected.signing.key.password="$PASS"
+          ./gradlew assemblePlaystoreRelease --stacktrace -Pandroid.injected.signing.store.file="$GITHUB_WORKSPACE/me/karasu.p12" -Pandroid.injected.signing.store.password="$PASS" -Pandroid.injected.signing.key.alias=karasu -Pandroid.injected.signing.key.password="$PASS" 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
 
       - uses: actions/upload-artifact@v4
         with:
