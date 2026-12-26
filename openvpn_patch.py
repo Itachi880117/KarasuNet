@@ -357,32 +357,147 @@ package com.v2ray.ang.openvpn
 import android.content.Intent
 import android.net.VpnService
 import android.os.Bundle
+import android.util.Base64
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.zip.ZipInputStream
+
+private const val LIMIT = 2 * 1024 * 1024
+
+private fun InputStream.readLimited(): ByteArray {
+    val out = ByteArrayOutputStream()
+    val buffer = ByteArray(8192)
+    while (true) {
+        val n = read(buffer)
+        if (n < 0) return out.toByteArray()
+        require(out.size() + n <= LIMIT) { "File is too large" }
+        out.write(buffer, 0, n)
+    }
+}
+
+private fun download(url: String): Pair<String, ByteArray> {
+    val c = URL(url).openConnection() as HttpURLConnection
+    c.connectTimeout = 15000
+    c.readTimeout = 15000
+    c.setRequestProperty("User-Agent", "KarasuNet")
+    try {
+        require(c.responseCode == 200) { "HTTP ${c.responseCode}" }
+        val header = c.getHeaderField("Content-Disposition").orEmpty()
+        val name = Regex("filename=\"?([^\";]+)").find(header)?.groupValues?.get(1)
+            ?: c.url.path.substringAfterLast('/').ifEmpty { c.url.host }
+        return name to c.inputStream.use { it.readLimited() }
+    } finally {
+        c.disconnect()
+    }
+}
+
+// Accepts: one .ovpn, a zip of .ovpn files, a list of links, or any of these in base64
+private fun parse(name: String, bytes: ByteArray, depth: Int = 0): List<Pair<String, String>> {
+    if (bytes.size > 1 && bytes[0] == 'P'.code.toByte() && bytes[1] == 'K'.code.toByte()) {
+        val found = mutableListOf<Pair<String, String>>()
+        ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
+            while (found.size < 100) {
+                val entry = zip.nextEntry ?: break
+                if (entry.name.endsWith(".ovpn", true)) {
+                    found += entry.name.substringAfterLast('/') to zip.readLimited().decodeToString()
+                }
+            }
+        }
+        return found
+    }
+    val text = bytes.decodeToString().trim()
+    val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
+    if (lines.any { it.startsWith("remote ") }) return listOf(name to text)
+    if (depth > 1) return emptyList()
+    val links = lines.filter { it.startsWith("https://") || it.startsWith("http://") }
+    if (links.isNotEmpty()) {
+        return links.take(50).flatMap {
+            val (n, b) = download(it)
+            parse(n, b, depth + 1)
+        }
+    }
+    val decoded = runCatching { Base64.decode(text, Base64.DEFAULT) }.getOrNull() ?: return emptyList()
+    return parse(name, decoded, depth + 1)
+}
+
+private fun safe(name: String) = name.removeSuffix(".ovpn").replace(Regex("[^\\p{L}\\p{N} ._-]"), "_").take(40)
+
+// Old servers are replaced only after the new ones were downloaded successfully
+private fun save(dir: File, group: String, profiles: List<Pair<String, String>>) {
+    require(profiles.isNotEmpty()) { "No OpenVPN config found" }
+    dir.listFiles()?.filter { it.name.startsWith("${group}__") }?.forEach { it.delete() }
+    profiles.forEachIndexed { i, (name, config) -> File(dir, "${group}__${safe(name)}~$i.ovpn").writeText(config) }
+}
+
+private fun groupOf(url: String) = "sub" + url.hashCode().toUInt()
+private fun title(file: File) = file.name.substringAfter("__").substringBeforeLast('~')
 
 class OvpnActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val file = File(filesDir, "karasu.ovpn")
+        val dir = File(filesDir, "ovpn").apply { mkdirs() }
         val prefs = getSharedPreferences("openvpn", MODE_PRIVATE)
+        fun list() = dir.listFiles().orEmpty().sortedBy { it.name }
+        fun links() = prefs.getStringSet("subs", emptySet()).orEmpty().toList().sorted()
+
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(primary = Color(0xFFD32F2F), onPrimary = Color.White)) {
-                var hasFile by remember { mutableStateOf(file.exists()) }
+                var files by remember { mutableStateOf(list()) }
+                var subs by remember { mutableStateOf(links()) }
+                var selected by remember { mutableStateOf(prefs.getString("selected", "").orEmpty()) }
+                var link by remember { mutableStateOf("") }
+                var message by remember { mutableStateOf("") }
+                var busy by remember { mutableStateOf(false) }
                 var user by remember { mutableStateOf(prefs.getString("user", "").orEmpty()) }
                 var pass by remember { mutableStateOf("") }
                 val state by OvpnService.state.collectAsState()
+                val scope = rememberCoroutineScope()
+                val current = files.firstOrNull { it.name == selected } ?: files.firstOrNull()
+
+                fun update(urls: List<String>) {
+                    busy = true
+                    message = "Updating..."
+                    scope.launch {
+                        val errors = withContext(Dispatchers.IO) {
+                            urls.mapNotNull { url ->
+                                runCatching {
+                                    val (name, bytes) = download(url)
+                                    save(dir, groupOf(url), parse(name, bytes))
+                                    prefs.edit().putStringSet("subs", links().toSet() + url).apply()
+                                }.exceptionOrNull()?.message
+                            }
+                        }
+                        files = list()
+                        subs = links()
+                        message = errors.firstOrNull() ?: "Updated"
+                        busy = false
+                    }
+                }
 
                 fun start() {
+                    val file = current ?: return
                     prefs.edit().putString("user", user).apply()
                     startForegroundService(
                         Intent(this, OvpnService::class.java)
@@ -395,39 +510,78 @@ class OvpnActivity : ComponentActivity() {
                     if (it.resultCode == RESULT_OK) start()
                 }
                 val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-                    val bytes = uri?.let { u ->
-                        contentResolver.openInputStream(u)?.use { it.readBytes() }
-                    }
-                    if (bytes != null && bytes.size <= 512 * 1024) {
-                        file.writeBytes(bytes)
-                        hasFile = true
+                    if (uri != null) {
+                        message = runCatching {
+                            val bytes = contentResolver.openInputStream(uri)!!.use { it.readLimited() }
+                            save(dir, "file" + System.currentTimeMillis(), parse("Imported", bytes))
+                            files = list()
+                            "Imported"
+                        }.getOrElse { it.message.orEmpty() }
                     }
                 }
                 val active = state == "CONNECTED" || state == "CONNECTING" || state == "RECONNECTING"
 
                 Surface(Modifier.fillMaxSize()) {
-                    Column(Modifier.safeDrawingPadding().padding(20.dp), Arrangement.spacedBy(12.dp)) {
-                        Text("OpenVPN", style = MaterialTheme.typography.headlineMedium)
-                        Text(state)
-                        OutlinedButton({ picker.launch(arrayOf("*/*")) }, Modifier.fillMaxWidth()) {
-                            Text(if (hasFile) "Replace .ovpn file" else "Import .ovpn file")
+                    LazyColumn(Modifier.safeDrawingPadding().padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        item { Text("OpenVPN", style = MaterialTheme.typography.headlineMedium) }
+                        item { Text(state) }
+                        item {
+                            OutlinedTextField(link, { link = it }, Modifier.fillMaxWidth(), label = { Text("Subscription link") }, singleLine = true)
                         }
-                        OutlinedTextField(user, { user = it }, Modifier.fillMaxWidth(), label = { Text("Username") }, singleLine = true)
-                        OutlinedTextField(
-                            pass, { pass = it }, Modifier.fillMaxWidth(), label = { Text("Password") },
-                            singleLine = true, visualTransformation = PasswordVisualTransformation()
-                        )
-                        Button(
-                            {
-                                if (active) {
-                                    startService(Intent(this@OvpnActivity, OvpnService::class.java).setAction(OvpnService.ACTION_STOP))
-                                } else {
-                                    val ask = VpnService.prepare(this@OvpnActivity)
-                                    if (ask != null) permission.launch(ask) else start()
-                                }
-                            },
-                            Modifier.fillMaxWidth(), enabled = hasFile
-                        ) { Text(if (active) "Disconnect" else "Connect") }
+                        item {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button({ update(listOf(link.trim())); link = "" }, enabled = !busy && link.isNotBlank()) { Text("Add") }
+                                OutlinedButton({ update(subs) }, enabled = !busy && subs.isNotEmpty()) { Text("Update") }
+                                OutlinedButton({ picker.launch(arrayOf("*/*")) }, enabled = !busy) { Text("File") }
+                            }
+                        }
+                        if (message.isNotEmpty()) item { Text(message) }
+                        items(subs) { url ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(URL(url).host, Modifier.weight(1f))
+                                TextButton({
+                                    dir.listFiles()?.filter { it.name.startsWith("${groupOf(url)}__") }?.forEach { it.delete() }
+                                    prefs.edit().putStringSet("subs", subs.toSet() - url).apply()
+                                    subs = links()
+                                    files = list()
+                                }, enabled = !busy) { Text("Remove link") }
+                            }
+                        }
+                        items(files) { file ->
+                            Row(
+                                Modifier.fillMaxWidth().clickable {
+                                    selected = file.name
+                                    prefs.edit().putString("selected", file.name).apply()
+                                },
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(file == current, null)
+                                Text(title(file), Modifier.weight(1f).padding(12.dp))
+                                TextButton({ file.delete(); files = list() }) { Text("Delete") }
+                            }
+                        }
+                        item {
+                            OutlinedTextField(user, { user = it }, Modifier.fillMaxWidth(), label = { Text("Username") }, singleLine = true)
+                        }
+                        item {
+                            OutlinedTextField(
+                                pass, { pass = it }, Modifier.fillMaxWidth(), label = { Text("Password") },
+                                singleLine = true, visualTransformation = PasswordVisualTransformation()
+                            )
+                        }
+                        item {
+                            Button(
+                                {
+                                    if (active) {
+                                        startService(Intent(this@OvpnActivity, OvpnService::class.java).setAction(OvpnService.ACTION_STOP))
+                                    } else {
+                                        val ask = VpnService.prepare(this@OvpnActivity)
+                                        if (ask != null) permission.launch(ask) else start()
+                                    }
+                                },
+                                Modifier.fillMaxWidth(), enabled = active || current != null
+                            ) { Text(if (active) "Disconnect" else "Connect") }
+                        }
                     }
                 }
             }
@@ -465,4 +619,12 @@ sub(drawer, '    MainDestination.Subscriptions,\n', '    MainDestination.Subscri
 sub(J / 'ui/mobile/main/MainActivity.kt', 'MainDestination.Subscriptions -> Intent(',
     'MainDestination.OpenVpn -> Intent(this, com.v2ray.ang.openvpn.OvpnActivity::class.java)\n            MainDestination.Subscriptions -> Intent(')
 sub(root / 'src/main/res/values/strings.xml', '</resources>', '    <string name="title_openvpn">OpenVPN</string>\n</resources>')
+# OpenVPN tab next to V2Ray and WireGuard (the drawer has no button in this design)
+pager = J / 'ui/mobile/main/component/MainServerPager.kt'
+sub(pager, 'internal fun ServerTypeBar() {', 'internal fun ServerTypeBar() {\n    val context = androidx.compose.ui.platform.LocalContext.current')
+sub(pager, 'listOf("V2Ray", "WireGuard").forEachIndexed', 'listOf("V2Ray", "WireGuard", "OpenVPN").forEachIndexed')
+sub(pager, '.clickable { serverType = i }', """.clickable {
+                        if (i == 2) context.startActivity(android.content.Intent(context, com.v2ray.ang.openvpn.OvpnActivity::class.java))
+                        else serverType = i
+                    }""")
 print('OpenVPN added')
