@@ -899,3 +899,263 @@ sub(J / 'ui/mobile/main/component/WireGuardPage.kt', '        if (up) {\n       
 sub(J / 'core/LauncherManager.kt', 'private fun startContextService(context: Context) {\n',
     'private fun startContextService(context: Context) {\n        com.v2ray.ang.openvpn.stopOpenVpn(context)\n')
 print('OpenVPN added')
+
+# New add-subscription UI for WireGuard and OpenVPN
+write(J / 'openvpn/SubUi.kt', r'''
+package com.v2ray.ang.openvpn
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.v2ray.ang.ui.mobile.compose.*
+
+private val Crimson = Color(0xFFD7192A)
+
+@Composable
+private fun RoundAction(glyph: String, label: String, enabled: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier.padding(start = 8.dp).size(44.dp).clip(RoundedCornerShape(12.dp))
+            .clickable(enabled = enabled, onClick = onClick).semantics { contentDescription = label },
+        contentAlignment = Alignment.Center
+    ) { Text(glyph, fontSize = 22.sp) }
+}
+
+// header is the subscription-userinfo value: total, upload, download, expire
+@Composable
+internal fun SubCard(
+    name: String, note: String, header: String, fa: Boolean, busy: Boolean,
+    onUpdate: () -> Unit, onDelete: () -> Unit, extra: @Composable () -> Unit = {}
+) {
+    val v = header.split(';').mapNotNull {
+        val p = it.split('=')
+        if (p.size == 2) p[1].trim().toDoubleOrNull()?.let { n -> p[0].trim().lowercase() to n } else null
+    }.toMap()
+    val total = v["total"] ?: 0.0
+    val used = (v["upload"] ?: 0.0) + (v["download"] ?: 0.0)
+    val expire = v["expire"] ?: 0.0
+    fun gb(b: Double) = String.format(java.util.Locale.US, "%.1f GB", b / 1073741824.0)
+    Column(
+        Modifier.fillMaxWidth().padding(bottom = 8.dp).glass(RoundedCornerShape(22.dp)).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(name, fontWeight = FontWeight.Bold, maxLines = 1)
+                if (note.isNotBlank()) Text(note, style = MaterialTheme.typography.bodySmall)
+            }
+            RoundAction("↻", if (fa) "آپدیت" else "Update", !busy, onUpdate)
+            RoundAction("✕", if (fa) "حذف" else "Delete", !busy, onDelete)
+        }
+        if (total > 0) LinearProgressIndicator(
+            progress = { (used / total).toFloat().coerceIn(0f, 1f) },
+            modifier = Modifier.fillMaxWidth(), color = Crimson
+        )
+        if (v.isNotEmpty()) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            val left = gb((total - used).coerceAtLeast(0.0))
+            Text(
+                if (total <= 0) (if (fa) "حجم نامحدود" else "Unlimited data")
+                else if (fa) "$left از ${gb(total)} مانده" else "$left of ${gb(total)} left",
+                style = MaterialTheme.typography.bodySmall
+            )
+            val days = kotlin.math.ceil((expire - System.currentTimeMillis() / 1000.0) / 86400).toInt().coerceAtLeast(0)
+            Text(
+                if (expire <= 0) (if (fa) "زمان نامحدود" else "No expiry")
+                else if (fa) "$days روز مانده" else "$days days left",
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
+        extra()
+    }
+}
+
+@Composable
+internal fun AddButton(fa: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    Button(
+        onClick = onClick, modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp).height(54.dp),
+        shape = CircleShape,
+        colors = ButtonDefaults.buttonColors(containerColor = Crimson, contentColor = Color.White)
+    ) { Text(if (fa) "+ افزودن ساب یا فایل" else "+ Add subscription or file", fontWeight = FontWeight.Bold) }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun AddSheet(
+    title: String, ext: String, fa: Boolean, busy: Boolean,
+    onClose: () -> Unit, onFile: () -> Unit, onLink: (String) -> Unit
+) {
+    var link by remember { mutableStateOf("") }
+    var bad by remember { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
+    ModalBottomSheet(
+        onDismissRequest = onClose,
+        containerColor = if (karasuLight) Color(0xFFFFF5F5) else Color(0xFF1B171D),
+        contentColor = MaterialTheme.colorScheme.onSurface
+    ) {
+        Column(
+            Modifier.fillMaxWidth().padding(start = 20.dp, end = 20.dp, bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(title, style = MaterialTheme.typography.titleLarge)
+            OutlinedTextField(
+                value = link, onValueChange = { link = it; bad = false }, singleLine = true, isError = bad,
+                modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp),
+                label = { Text(if (fa) "لینک ساب" else "Subscription link") }
+            )
+            if (bad) Text(if (fa) "لینک باید با http شروع شود" else "The link must start with http", color = MaterialTheme.colorScheme.error)
+            FilledTonalButton(
+                onClick = { link = clipboard.getText()?.text?.trim().orEmpty(); bad = false },
+                modifier = Modifier.fillMaxWidth().height(44.dp)
+            ) { Text(if (fa) "جای‌گذاری از کلیپ‌بورد" else "Paste from clipboard") }
+            Button(
+                enabled = !busy && link.isNotBlank(), modifier = Modifier.fillMaxWidth().height(54.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = Crimson, contentColor = Color.White),
+                onClick = {
+                    val url = link.trim()
+                    if (url.startsWith("http://") || url.startsWith("https://")) {
+                        onLink(url)
+                        onClose()
+                    } else bad = true
+                }
+            ) { Text(if (busy) (if (fa) "در حال دریافت…" else "Updating…") else if (fa) "ذخیره و دریافت" else "Save and download") }
+            OutlinedButton(
+                onClick = { onClose(); onFile() },
+                modifier = Modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(16.dp)
+            ) { Text(if (fa) "انتخاب فایل ‎$ext" else "Choose a $ext file") }
+        }
+    }
+}
+''')
+
+# Wraps a page's list in a Box with the pinned Add button, and swaps the list header
+def redesign(path, page, items_line, header):
+    s = path.read_text(encoding='utf-8')
+    start = s.index('internal fun ' + page + '(')
+    end = s.index('\n}\n', start)
+    body = s[start:end]
+    a = body.index('        item {\n')
+    z = body.index('        ' + items_line)
+    body = body[:a] + header + body[z:]
+    old = '    LazyColumn(\n        modifier = Modifier.fillMaxSize(),\n'
+    assert body.count(old) == 1, page
+    body = body.replace(old, '''    var adding by remember { mutableStateOf(false) }
+    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    val listScope = rememberCoroutineScope()
+    androidx.compose.foundation.layout.Box(Modifier.fillMaxSize()) {
+    LazyColumn(
+        state = listState,
+        modifier = Modifier.fillMaxSize(),
+''')
+    assert 'bottom = bottom + 8.dp)' in body, page
+    body = body.replace('bottom = bottom + 8.dp)', 'bottom = bottom + 70.dp)')
+    body += '''
+    com.v2ray.ang.openvpn.AddButton(fa, Modifier.align(Alignment.BottomCenter).padding(bottom = bottom + 8.dp)) {
+        listScope.launch { listState.scrollToItem(0); adding = true }
+    }
+    }'''
+    path.write_text(s[:start] + body + s[end:], encoding='utf-8')
+
+wg = J / 'ui/mobile/main/component/WireGuardPage.kt'
+redesign(wg, 'WireGuardPage', 'items(list', '''        item {
+            error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            SubscriptionBox(fa, adding, { adding = false }, { picker.launch(arrayOf("*/*")) }) { list = files(context) }
+        }
+''')
+s = wg.read_text(encoding='utf-8')
+a = s.index('private fun SubscriptionBox(')
+z = s.index('\n}\n', a) + 3
+box = s[a:z]
+box = box.replace('private fun SubscriptionBox(fa: Boolean, onUpdated: () -> Unit) {',
+    'private fun SubscriptionBox(fa: Boolean, adding: Boolean, onClose: () -> Unit, onFile: () -> Unit, onUpdated: () -> Unit) {')
+box = box.replace('    var url by remember { mutableStateOf("") }\n', '')
+save = 'subs = subs.sortedBy { it.getInt("id") }\n'
+assert save in box
+box = box.replace(save, save + '                    sub.put("time", java.text.SimpleDateFormat("HH:mm", java.util.Locale.US).format(java.util.Date()))\n')
+ui = box.index('    subs.forEach { WgUsageCard(') if '    subs.forEach { WgUsageCard(' in box else box.index('    Column(Modifier.fillMaxWidth().padding(top = 8.dp).glass(')
+box = box[:ui] + '''    subs.forEach { sub ->
+        val time = sub.optString("time")
+        val note = listOf(if (time.isEmpty()) "" else (if (fa) "آپدیت: " else "Updated: ") + time, sub.optString("info"))
+            .filter { it.isNotBlank() }.joinToString("\\n")
+        com.v2ray.ang.openvpn.SubCard(sub.getString("name"), note, sub.optString("usage"), fa, busy,
+            onUpdate = { refresh(listOf(sub)) },
+            onDelete = {
+                removeFiles(context, sub.getInt("id"))
+                subs = subs.filter { it !== sub }
+                saveSubs(context, subs)
+                onUpdated()
+            })
+    }
+    if (busy) Text(if (fa) "در حال دریافت…" else "Updating…")
+    if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
+    if (adding) com.v2ray.ang.openvpn.AddSheet(
+        if (fa) "افزودن به WireGuard" else "Add to WireGuard", ".conf", fa, busy, onClose, onFile
+    ) { link ->
+        val old = subs.firstOrNull { it.getString("url") == link }
+        val sub = old ?: newSub((subs.maxOfOrNull { it.getInt("id") } ?: 0) + 1, link)
+        if (old == null) {
+            subs = subs + sub
+            saveSubs(context, subs)
+        }
+        refresh(listOf(sub))
+    }
+}
+'''
+wg.write_text(s[:a] + box + s[z:], encoding='utf-8')
+
+redesign(J / 'openvpn/OvpnPage.kt', 'OvpnPage', 'items(files', '''        item {
+            var showLogin by remember { mutableStateOf(false) }
+            val needsLogin = files.any { it.readText().contains("auth-user-pass") }
+            val login: @Composable () -> Unit = {
+                if (needsLogin) Column {
+                    TextButton(onClick = { showLogin = !showLogin }, modifier = Modifier.fillMaxWidth()) {
+                        Text((if (fa) "نام کاربری و رمز " else "Username and password ") + if (showLogin) "▲" else "▼")
+                    }
+                    if (showLogin) {
+                        OutlinedTextField(user, { user = it }, Modifier.fillMaxWidth(), label = { Text(if (fa) "نام کاربری" else "Username") }, singleLine = true)
+                        OutlinedTextField(
+                            pass, { pass = it }, Modifier.fillMaxWidth(), label = { Text(if (fa) "رمز" else "Password") },
+                            singleLine = true, visualTransformation = PasswordVisualTransformation()
+                        )
+                    }
+                }
+            }
+            if (state.startsWith("ERROR")) Text(state, color = MaterialTheme.colorScheme.error)
+            subs.forEachIndexed { i, url ->
+                val time = prefs.getString("time:$url", null)
+                SubCard(URL(url).host, if (time == null) "" else (if (fa) "آپدیت: " else "Updated: ") + time,
+                    prefs.getString("info:$url", "").orEmpty(), fa, busy,
+                    onUpdate = { update(listOf(url)) },
+                    onDelete = {
+                        dir.listFiles()?.filter { it.name.startsWith("${groupOf(url)}__") }?.forEach { it.delete() }
+                        prefs.edit().putStringSet("subs", subs.toSet() - url).remove("time:$url").remove("info:$url").apply()
+                        subs = links()
+                        files = list()
+                    },
+                    extra = { if (i == 0) login() })
+            }
+            if (subs.isEmpty()) login()
+            if (busy) Text(if (fa) "در حال دریافت…" else "Updating…")
+            if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
+            if (adding) AddSheet(
+                if (fa) "افزودن به OpenVPN" else "Add to OpenVPN", ".ovpn", fa, busy,
+                { adding = false }, { picker.launch(arrayOf("*/*")) }
+            ) { url ->
+                prefs.edit().putStringSet("subs", links().toSet() + url).apply()
+                subs = links()
+                update(listOf(url))
+            }
+        }
+''')
+print('new subscription UI added')
