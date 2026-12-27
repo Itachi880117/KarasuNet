@@ -904,7 +904,15 @@ print('OpenVPN added')
 write(J / 'openvpn/SubUi.kt', r'''
 package com.v2ray.ang.openvpn
 
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
@@ -927,12 +935,28 @@ import com.v2ray.ang.ui.mobile.compose.*
 private val Crimson = Color(0xFFD7192A)
 
 @Composable
-private fun RoundAction(glyph: String, label: String, enabled: Boolean, onClick: () -> Unit) {
+private fun RoundAction(delete: Boolean, label: String, enabled: Boolean, onClick: () -> Unit) {
+    val color = LocalContentColor.current.copy(alpha = if (enabled) 1f else 0.4f)
     Box(
-        Modifier.padding(start = 8.dp).size(44.dp).clip(RoundedCornerShape(12.dp))
+        Modifier.padding(start = 8.dp).size(44.dp).clip(CircleShape).background(Crimson.copy(alpha = 0.10f))
             .clickable(enabled = enabled, onClick = onClick).semantics { contentDescription = label },
         contentAlignment = Alignment.Center
-    ) { Text(glyph, fontSize = 22.sp) }
+    ) {
+        Canvas(Modifier.size(22.dp)) {
+            val u = size.width / 24f
+            fun line(x1: Float, y1: Float, x2: Float, y2: Float) =
+                drawLine(color, Offset(x1 * u, y1 * u), Offset(x2 * u, y2 * u), 2.4f * u, StrokeCap.Round)
+            if (delete) {
+                line(5f, 5f, 19f, 19f)
+                line(19f, 5f, 5f, 19f)
+            } else {
+                drawArc(color, 0f, 312f, false, Offset(3f * u, 3f * u), Size(18f * u, 18f * u),
+                    style = Stroke(2.4f * u, cap = StrokeCap.Round))
+                line(21f, 3.5f, 21f, 9f)
+                line(21f, 9f, 15.5f, 9f)
+            }
+        }
+    }
 }
 
 // header is the subscription-userinfo value: total, upload, download, expire
@@ -956,23 +980,25 @@ internal fun SubCard(
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text(name, fontWeight = FontWeight.Bold, maxLines = 1)
+                Text(if (fa) "حجم باقی‌مانده" else "Data left", style = MaterialTheme.typography.bodySmall)
+                Text(
+                    if (remain != null) gb(remain)
+                    else if (v["total"] == 0.0) (if (fa) "نامحدود" else "Unlimited")
+                    else "—",
+                    style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold, maxLines = 1
+                )
                 if (note.isNotBlank()) Text(note, style = MaterialTheme.typography.bodySmall)
             }
-            RoundAction("↻", if (fa) "آپدیت" else "Update", !busy, onUpdate)
-            RoundAction("✕", if (fa) "حذف" else "Delete", !busy, onDelete)
+            RoundAction(false, if (fa) "آپدیت" else "Update", !busy, onUpdate)
+            RoundAction(true, if (fa) "حذف" else "Delete", !busy, onDelete)
         }
         if (total > 0) LinearProgressIndicator(
             progress = { (1 - (remain ?: total) / total).toFloat().coerceIn(0f, 1f) },
-            modifier = Modifier.fillMaxWidth(), color = Crimson
+            modifier = Modifier.fillMaxWidth(), color = Crimson, gapSize = 0.dp, drawStopIndicator = {}
         )
         if (v.isNotEmpty()) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(
-                if (remain != null) {
-                    if (total > 0) (if (fa) "${gb(remain)} از ${gb(total)} مانده" else "${gb(remain)} of ${gb(total)} left")
-                    else if (fa) "${gb(remain)} مانده" else "${gb(remain)} left"
-                } else if (v["total"] == 0.0) (if (fa) "حجم نامحدود" else "Unlimited data")
-                else if (fa) "حجم: —" else "Data: —",
+                if (total <= 0) "" else (if (fa) "مصرف‌شده: " else "Used: ") + gb(if (remain != null) (total - remain).coerceAtLeast(0.0) else used) + " / " + gb(total),
                 style = MaterialTheme.typography.bodySmall
             )
             val days = kotlin.math.ceil((expire - System.currentTimeMillis() / 1000.0) / 86400).toInt().coerceAtLeast(0)
@@ -987,20 +1013,35 @@ internal fun SubCard(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun GroupChips(groups: List<Pair<String, String>>, selected: String, onPick: (String) -> Unit) {
-    Row(
-        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(bottom = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        groups.forEach { (key, name) ->
-            FilterChip(
-                selected = key == selected, onClick = { onPick(key) }, label = { Text(name) },
-                colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Crimson, selectedLabelColor = Color.White)
+internal fun GroupChips(groups: List<Triple<String, String, Int>>, selected: String, onPick: (String) -> Unit) {
+    if (groups.isEmpty()) return
+    val tab: @Composable (Triple<String, String, Int>, Modifier) -> Unit = { (key, name, count), modifier ->
+        val on = key == selected
+        Row(
+            modifier.height(44.dp).clip(CircleShape)
+                .background(if (on) Crimson.copy(alpha = 0.14f) else Color.Transparent)
+                .clickable { onPick(key) }.padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Text(
+                name, Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                color = if (on) Crimson else MaterialTheme.colorScheme.onSurface,
+                fontWeight = if (on) FontWeight.Bold else FontWeight.Normal, fontSize = 14.sp
+            )
+            Text(
+                "$count",
+                Modifier.padding(start = 6.dp).clip(CircleShape).background(if (on) Crimson else Color.Gray)
+                    .padding(horizontal = 8.dp, vertical = 1.dp),
+                color = Color.White, fontSize = 12.sp
             )
         }
     }
+    val bar = Modifier.fillMaxWidth().padding(bottom = 10.dp).shadow(3.dp, CircleShape)
+        .background(if (karasuLight) Color.White else Color(0xFF1B171D), CircleShape).padding(4.dp)
+    if (groups.size <= 2) Row(bar) { groups.forEach { tab(it, Modifier.weight(1f)) } }
+    else Row(bar.horizontalScroll(rememberScrollState())) { groups.forEach { tab(it, Modifier.width(170.dp)) } }
 }
 
 @Composable
@@ -1122,14 +1163,23 @@ save = 'subs = subs.sortedBy { it.getInt("id") }\n'
 assert save in box
 box = box.replace(save, save + '                    sub.put("time", java.text.SimpleDateFormat("HH:mm", java.util.Locale.US).format(java.util.Date()))\n')
 ui = box.index('    subs.forEach { WgUsageCard(') if '    subs.forEach { WgUsageCard(' in box else box.index('    Column(Modifier.fillMaxWidth().padding(top = 8.dp).glass(')
-box = box[:ui] + '''    val chips = subs.map { it.getInt("id").toString() to it.getString("name") } +
-        if (loose.isEmpty()) emptyList<Pair<String, String>>() else listOf("-1" to if (fa) "فایل‌ها" else "Files")
+box = box[:ui] + '''    val names = subs.mapIndexed { i, sub ->
+        val name = sub.getString("name")
+        val before = subs.take(i).count { it.getString("name") == name }
+        sub.getInt("id") to if (before == 0) name else "$name ${before + 1}"
+    }.toMap()
+    val all = files(context)
+    val chips = subs.map { sub ->
+        val id = sub.getInt("id")
+        Triple(id.toString(), names[id].orEmpty(), all.count { it.name.startsWith("s${id}_") })
+    } + if (loose.isEmpty()) emptyList<Triple<String, String, Int>>()
+        else listOf(Triple("-1", if (fa) "فایل‌ها" else "Files", loose.size))
     com.v2ray.ang.openvpn.GroupChips(chips, group.toString()) { onPick(it.toInt()) }
     subs.filter { it.getInt("id") == group }.forEach { sub ->
         val time = sub.optString("time")
         val note = listOf(if (time.isEmpty()) "" else (if (fa) "آپدیت: " else "Updated: ") + time, sub.optString("info"))
             .filter { it.isNotBlank() }.joinToString("\\n")
-        com.v2ray.ang.openvpn.SubCard(sub.getString("name"), note, sub.optString("usage"), fa, busy,
+        com.v2ray.ang.openvpn.SubCard(names[sub.getInt("id")].orEmpty(), note, sub.optString("usage"), fa, busy,
             onUpdate = { refresh(listOf(sub)) },
             onDelete = {
                 removeFiles(context, sub.getInt("id"))
@@ -1174,13 +1224,19 @@ redesign(J / 'openvpn/OvpnPage.kt', 'OvpnPage', 'items(files', '''        item {
                 }
             }
             if (state.startsWith("ERROR")) Text(state, color = MaterialTheme.colorScheme.error)
-            GroupChips(
-                subs.map { it to URL(it).host } + if (loose.isEmpty()) emptyList<Pair<String, String>>() else listOf("" to if (fa) "فایل‌ها" else "Files"),
-                group
-            ) { pick(it) }
+            val names = subs.mapIndexed { i, url ->
+                val host = URL(url).host
+                val before = subs.take(i).count { URL(it).host == host }
+                url to if (before == 0) host else "$host ${before + 1}"
+            }.toMap()
+            val chips = subs.map { url ->
+                Triple(url, names[url].orEmpty(), files.count { it.name.startsWith(groupOf(url) + "__") })
+            } + if (loose.isEmpty()) emptyList<Triple<String, String, Int>>()
+                else listOf(Triple("", if (fa) "فایل‌ها" else "Files", loose.size))
+            GroupChips(chips, group) { pick(it) }
             subs.filter { it == group }.forEach { url ->
                 val time = prefs.getString("time:$url", null)
-                SubCard(URL(url).host, if (time == null) "" else (if (fa) "آپدیت: " else "Updated: ") + time,
+                SubCard(names[url].orEmpty(), if (time == null) "" else (if (fa) "آپدیت: " else "Updated: ") + time,
                     panelHeader(prefs.getString("info:$url", "").orEmpty()), fa, busy,
                     onUpdate = { update(listOf(url)) },
                     onDelete = {
