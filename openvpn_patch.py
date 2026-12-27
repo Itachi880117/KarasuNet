@@ -946,8 +946,8 @@ internal fun SubCard(
         if (p.size == 2) p[1].trim().toDoubleOrNull()?.let { n -> p[0].trim().lowercase() to n } else null
     }.toMap()
     val total = v["total"] ?: 0.0
-    val remain = v["left"] ?: if (total > 0) (total - used).coerceAtLeast(0.0) else null
     val used = (v["upload"] ?: 0.0) + (v["download"] ?: 0.0)
+    val remain = v["left"] ?: if (total > 0) (total - used).coerceAtLeast(0.0) else null
     val expire = v["expire"] ?: 0.0
     fun gb(b: Double) = String.format(java.util.Locale.US, "%.1f GB", b / 1073741824.0)
     Column(
