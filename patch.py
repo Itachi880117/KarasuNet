@@ -3215,3 +3215,62 @@ add('QuickPanel.kt','Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, 
 add('QuickPanel.kt','Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp),','Row(Modifier.fillMaxWidth().karasuEnter(0, -1).padding(horizontal = 12.dp),')
 add('MainBottomBar.kt','.padding(horizontal = 16.dp, vertical = 8.dp)\n            .barCrows(),','.karasuEnter(700, 1)\n            .padding(horizontal = 16.dp, vertical = 8.dp)\n            .barCrows(),')
 print('entrance animation added')
+
+import sys, pathlib
+# WireGuard: take every server, with its panel name, from the subscription page
+p = pathlib.Path(sys.argv[1]) / 'V2rayNG/app/src/main/java/com/v2ray/ang/ui/mobile/main/component/WireGuardPage.kt'
+s = p.read_text(encoding='utf-8')
+for old, new in [
+    ('private fun updateSub(', r'''private fun panelGet(url: String, accept: String): String {
+    val con = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+    con.connectTimeout = 15000
+    con.readTimeout = 15000
+    con.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36")
+    con.setRequestProperty("Accept", accept)
+    try {
+        check(con.responseCode == 200) { "HTTP ${con.responseCode}" }
+        return con.inputStream.bufferedReader().readText()
+    } finally {
+        con.disconnect()
+    }
+}
+
+// Panels whose page lists one "?host=N" file per server: returns (usage header, name to conf)
+private fun fetchPanel(url: String): Pair<String?, List<Pair<String, String>>>? {
+    if ('?' in url || "/sub/" !in url) return null
+    val page = runCatching { panelGet(url, "text/html") }.getOrNull() ?: return null
+    val servers = Regex("<a\\b[^>]*?href=\"[^\"]*[?&]host=(\\d+)\"[^>]*>(.*?)</a>", RegexOption.DOT_MATCHES_ALL)
+        .findAll(page).mapNotNull { link ->
+            val name = Regex("class=\"cfg-n\"[^>]*>([^<]+)<").find(link.groupValues[2])?.groupValues?.get(1)
+            name?.let { link.groupValues[1] to it.replace("&#39;", "'").replace("&quot;", "\"").replace("&amp;", "&").trim() }
+        }.distinctBy { it.first }.take(60).toList()
+    if (servers.isEmpty()) return null
+    val items = servers.map { (id, name) ->
+        val get = { runCatching { panelGet("$url?host=$id", "*/*") }.getOrNull() }
+        name to (get() ?: get() ?: "")
+    }
+    if (items.all { it.second.isEmpty() }) return null
+
+    fun find(pattern: String) = Regex(pattern, RegexOption.DOT_MATCHES_ALL).find(page)?.groupValues?.get(1)
+    val left = find("data-left=\"(\\d+)\"")?.toLongOrNull()
+    val total = find("id=\"dataMeter\".*?data-bf=\"(\\d+)\"")?.toLongOrNull()
+    val expire = find("Valid until (\\d{4}-\\d{2}-\\d{2})")?.let {
+        java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).parse(it)?.time?.div(1000)
+    }
+    val header = if (left == null || total == null) null
+        else "total=$total; download=${(total - left).coerceAtLeast(0)}; expire=${expire ?: 0}"
+    return header to items
+}
+
+private fun updateSub('''),
+    ('val (header, body) = fetchSub(sub.getString("url"))',
+     '''val panel = fetchPanel(sub.getString("url"))
+    val (header, body) = if (panel == null) fetchSub(sub.getString("url")) else panel.first to ""'''),
+    ('val items = parseSub(body).mapIndexedNotNull', 'val items = (panel?.second ?: parseSub(body)).mapIndexedNotNull'),
+    ('val scheme = raw.substringBefore("://").lowercase()',
+     'require(raw.isNotEmpty()) { "download failed" }\n                val scheme = raw.substringBefore("://").lowercase()'),
+]:
+    assert old in s, old
+    s = s.replace(old, new, 1)
+p.write_text(s, encoding='utf-8')
+print('wireguard panel added')

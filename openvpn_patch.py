@@ -515,21 +515,42 @@ private fun parse(name: String, bytes: ByteArray, depth: Int = 0): List<Pair<Str
     return parse(name, decoded, depth + 1)
 }
 
-private fun safe(name: String) = name.removeSuffix(".ovpn").replace(Regex("[^\\p{L}\\p{N} ._()+-]"), "_").take(40)
+private fun safe(name: String) = name.removeSuffix(".ovpn").replace(Regex("[^\\p{L}\\p{M}\\p{N} ._()+\u200c-]"), "_").take(40)
+
+private fun unescape(text: String) = text.replace("&#39;", "'").replace("&quot;", "\"").replace("&amp;", "&").trim()
+
+// Server names exactly as the panel page shows them, by host number
+private fun panelNames(page: String): Map<Int, String> =
+    Regex("<a\\b[^>]*?href=\"[^\"]*[?&]host=(\\d+)\"[^>]*>(.*?)</a>", RegexOption.DOT_MATCHES_ALL)
+        .findAll(page).mapNotNull { link ->
+            val name = Regex("class=\"cfg-n\"[^>]*>([^<]+)<").find(link.groupValues[2])?.groupValues?.get(1)
+            name?.let { link.groupValues[1].toInt() to unescape(it) }
+        }.toMap()
+
+// "bytesLeft|bytesTotal|yyyy-MM-dd"; a field the page lacks stays empty
+private fun usage(page: String): String {
+    fun find(pattern: String) = Regex(pattern, RegexOption.DOT_MATCHES_ALL).find(page)?.groupValues?.get(1).orEmpty()
+    val left = find("data-left=\"(\\d+)\"")
+    val total = find("id=\"dataMeter\".*?data-bf=\"(\\d+)\"")
+    val until = find("Valid until (\\d{4}-\\d{2}-\\d{2})")
+    return "$left|$total|$until"
+}
 
 private fun remotes(config: String) = config.lines().map { it.trim() }.filter { it.startsWith("remote ") }
 
 // Some panels send one server per link and list the others as "?host=N"
-private fun fetchAll(url: String): List<Pair<String, String>> {
+private fun fetchAll(url: String, info: (String) -> Unit = {}): List<Pair<String, String>> {
     val first = runCatching {
         val (name, bytes) = download(url)
         parse(name, bytes)
     }
     if ('?' in url || "/sub/" !in url) return first.getOrThrow()
-    val listed = runCatching {
-        val page = download(url, BROWSER, "text/html").second.decodeToString()
+    val page = runCatching { download(url, BROWSER, "text/html").second.decodeToString() }.getOrDefault("")
+    info(usage(page))
+    val names = panelNames(page)
+    val listed = names.keys.toList().ifEmpty {
         Regex("[?&]host=(\\d+)").findAll(page).map { it.groupValues[1].toInt() }.distinct().take(60).toList()
-    }.getOrDefault(emptyList())
+    }
     val found = LinkedHashMap<String, Pair<String, String>>()
     var misses = 0
     for (id in listed.ifEmpty { (0..40).toList() }) {
@@ -538,14 +559,19 @@ private fun fetchAll(url: String): List<Pair<String, String>> {
             parse(name, bytes)
         }.getOrDefault(emptyList())
         var added = false
-        for (profile in more) {
-            if (found.putIfAbsent(remotes(profile.second).joinToString(), profile) == null) added = true
+        val title = names[id]
+        more.forEachIndexed { i, profile ->
+            // a server named on the panel page keeps its own card and that name
+            val key = if (title != null) "$id/$i" else remotes(profile.second).joinToString()
+            val named = if (title != null) title to profile.second else profile
+            if (found.putIfAbsent(key, named) == null) added = true
         }
         misses = if (added) 0 else misses + 1
         if (listed.isEmpty() && misses >= if (found.isEmpty()) 8 else 5) break
     }
     val all = found.values.toList()
     val normal = first.getOrDefault(emptyList())
+    if (names.isNotEmpty() && all.isNotEmpty()) return all
     if (all.size <= normal.size) return first.getOrThrow()
     // if the panel gives every file the same name, show the server address instead
     return if (all.map { it.first }.distinct().size < all.size) {
@@ -560,8 +586,49 @@ private fun save(dir: File, group: String, profiles: List<Pair<String, String>>)
     profiles.forEachIndexed { i, (name, config) -> File(dir, "${group}__${safe(name)}~$i.ovpn").writeText(config) }
 }
 
+private val FLAGS = listOf("azar" to "AZ", "germany" to "DE", "sweden" to "SE", "netherlands" to "NL", "usa" to "US", "united states" to "US", "türkiye" to "TR", "turkiye" to "TR", "turkey" to "TR", "france" to "FR", "united kingdom" to "GB", "england" to "GB", "finland" to "FI", "switzerland" to "CH", "austria" to "AT", "italy" to "IT", "spain" to "ES", "poland" to "PL", "canada" to "CA", "japan" to "JP", "singapore" to "SG", "emirates" to "AE", "russia" to "RU", "armenia" to "AM", "albania" to "AL", "luxembourg" to "LU")
+
+// Flag from the country name in the server's title; a globe when there is none
+private fun flag(name: String): String {
+    val code = FLAGS.firstOrNull { name.lowercase(java.util.Locale.ROOT).contains(it.first) }?.second ?: return "🌐"
+    return code.map { String(Character.toChars(0x1F1E6 + (it - 'A'))) }.joinToString("")
+}
+
 private fun groupOf(url: String) = "sub" + url.hashCode().toUInt()
 private fun title(file: File) = file.name.substringAfter("__").substringBeforeLast('~')
+
+@Composable
+private fun UsageCard(info: String, fa: Boolean) {
+    val parts = info.split('|')
+    if (parts.size < 3) return
+    val left = parts[0].toLongOrNull()
+    val total = parts[1].toLongOrNull()
+    val end = runCatching { java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).parse(parts[2])?.time }.getOrNull()
+    if (left == null && end == null) return
+    fun gb(bytes: Long) = String.format(java.util.Locale.US, "%.1f GB", bytes / 1073741824.0)
+    Column(Modifier.fillMaxWidth().padding(top = 8.dp).glass(RoundedCornerShape(24.dp)).padding(18.dp)) {
+        Row(Modifier.fillMaxWidth()) {
+            Column(Modifier.weight(1f)) {
+                Text(if (fa) "حجم باقی‌مانده" else "Data left", style = MaterialTheme.typography.bodySmall)
+                Text(left?.let { gb(it) } ?: "—", style = MaterialTheme.typography.headlineSmall)
+            }
+            Column(horizontalAlignment = Alignment.End) {
+                Text(if (fa) "زمان باقی‌مانده" else "Time left", style = MaterialTheme.typography.bodySmall)
+                val days = end?.let { ((it - System.currentTimeMillis()) / 86_400_000L).coerceAtLeast(0) }
+                Text(days?.let { if (fa) "$it روز" else "$it days" } ?: "—", style = MaterialTheme.typography.headlineSmall)
+            }
+        }
+        if (left != null && total != null && total > 0) {
+            val used = (total - left).coerceAtLeast(0)
+            LinearProgressIndicator(
+                progress = { (used.toFloat() / total).coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                color = Color(0xFFD7192A)
+            )
+            Text((if (fa) "مصرف‌شده: " else "Used: ") + gb(used) + " / " + gb(total), style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
 
 @Composable
 internal fun OvpnPage(bottom: Dp) {
@@ -569,7 +636,9 @@ internal fun OvpnPage(bottom: Dp) {
     val fa = LocalConfiguration.current.locales[0].language == "fa"
     val dir = remember { File(context.filesDir, "ovpn").apply { mkdirs() } }
     val prefs = remember { context.getSharedPreferences("openvpn", Context.MODE_PRIVATE) }
-    fun list() = dir.listFiles().orEmpty().sortedBy { it.name }
+    fun list() = dir.listFiles().orEmpty().sortedWith(
+        compareBy<File>({ it.name.substringBefore("__") }, { it.name.substringAfterLast('~').removeSuffix(".ovpn").toIntOrNull() ?: 0 })
+    )
     fun links() = prefs.getStringSet("subs", emptySet()).orEmpty().toList().sorted()
 
     var files by remember { mutableStateOf(list()) }
@@ -595,7 +664,7 @@ internal fun OvpnPage(bottom: Dp) {
             val errors = withContext(Dispatchers.IO) {
                 urls.mapNotNull { url ->
                     runCatching {
-                        save(dir, groupOf(url), fetchAll(url))
+                        save(dir, groupOf(url), fetchAll(url) { prefs.edit().putString("info:$url", it).apply() })
                         val time = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
                         prefs.edit().putString("time:$url", time).apply()
                     }.exceptionOrNull()?.message
@@ -648,6 +717,7 @@ internal fun OvpnPage(bottom: Dp) {
                 modifier = Modifier.fillMaxWidth().height(40.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD7192A), contentColor = Color.White)
             ) { Text(if (fa) "افزودن فایل ‎.ovpn" else "Add .ovpn file") }
+            subs.forEach { url -> UsageCard(prefs.getString("info:$url", "").orEmpty(), fa) }
             if (state.startsWith("ERROR")) Text(state, color = MaterialTheme.colorScheme.error)
             Column(Modifier.fillMaxWidth().padding(top = 8.dp).glass(RoundedCornerShape(24.dp)).padding(14.dp)) {
                 if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
@@ -658,7 +728,7 @@ internal fun OvpnPage(bottom: Dp) {
                         TextButton(enabled = !busy, onClick = { update(listOf(url)) }) { Text(if (fa) "آپدیت" else "Update") }
                         TextButton(enabled = !busy, onClick = {
                             dir.listFiles()?.filter { it.name.startsWith("${groupOf(url)}__") }?.forEach { it.delete() }
-                            prefs.edit().putStringSet("subs", subs.toSet() - url).remove("time:$url").apply()
+                            prefs.edit().putStringSet("subs", subs.toSet() - url).remove("time:$url").remove("info:$url").apply()
                             subs = links()
                             files = list()
                         }) { Text(if (fa) "حذف" else "Delete") }
@@ -699,7 +769,7 @@ internal fun OvpnPage(bottom: Dp) {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(Modifier.weight(1f)) {
-                    Text(title(file), maxLines = 1)
+                    Text(flag(title(file)) + " " + title(file), maxLines = 1)
                     TextButton(colors = red, contentPadding = PaddingValues(0.dp), onClick = {
                         pings[file.name] = "…"
                         scope.launch { pings[file.name] = withContext(Dispatchers.IO) { ping(file) } }
