@@ -905,6 +905,8 @@ write(J / 'openvpn/SubUi.kt', r'''
 package com.v2ray.ang.openvpn
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -944,6 +946,7 @@ internal fun SubCard(
         if (p.size == 2) p[1].trim().toDoubleOrNull()?.let { n -> p[0].trim().lowercase() to n } else null
     }.toMap()
     val total = v["total"] ?: 0.0
+    val remain = v["left"] ?: if (total > 0) (total - used).coerceAtLeast(0.0) else null
     val used = (v["upload"] ?: 0.0) + (v["download"] ?: 0.0)
     val expire = v["expire"] ?: 0.0
     fun gb(b: Double) = String.format(java.util.Locale.US, "%.1f GB", b / 1073741824.0)
@@ -960,24 +963,43 @@ internal fun SubCard(
             RoundAction("✕", if (fa) "حذف" else "Delete", !busy, onDelete)
         }
         if (total > 0) LinearProgressIndicator(
-            progress = { (used / total).toFloat().coerceIn(0f, 1f) },
+            progress = { (1 - (remain ?: total) / total).toFloat().coerceIn(0f, 1f) },
             modifier = Modifier.fillMaxWidth(), color = Crimson
         )
         if (v.isNotEmpty()) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            val left = gb((total - used).coerceAtLeast(0.0))
             Text(
-                if (total <= 0) (if (fa) "حجم نامحدود" else "Unlimited data")
-                else if (fa) "$left از ${gb(total)} مانده" else "$left of ${gb(total)} left",
+                if (remain != null) {
+                    if (total > 0) (if (fa) "${gb(remain)} از ${gb(total)} مانده" else "${gb(remain)} of ${gb(total)} left")
+                    else if (fa) "${gb(remain)} مانده" else "${gb(remain)} left"
+                } else if (v["total"] == 0.0) (if (fa) "حجم نامحدود" else "Unlimited data")
+                else if (fa) "حجم: —" else "Data: —",
                 style = MaterialTheme.typography.bodySmall
             )
             val days = kotlin.math.ceil((expire - System.currentTimeMillis() / 1000.0) / 86400).toInt().coerceAtLeast(0)
             Text(
-                if (expire <= 0) (if (fa) "زمان نامحدود" else "No expiry")
+                if (v["expire"] == null) (if (fa) "زمان: —" else "Time: —")
+                else if (expire <= 0) (if (fa) "زمان نامحدود" else "No expiry")
                 else if (fa) "$days روز مانده" else "$days days left",
                 style = MaterialTheme.typography.bodySmall
             )
         }
         extra()
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun GroupChips(groups: List<Pair<String, String>>, selected: String, onPick: (String) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(bottom = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        groups.forEach { (key, name) ->
+            FilterChip(
+                selected = key == selected, onClick = { onPick(key) }, label = { Text(name) },
+                colors = FilterChipDefaults.filterChipColors(selectedContainerColor = Crimson, selectedLabelColor = Color.White)
+            )
+        }
     }
 }
 
@@ -1070,21 +1092,40 @@ def redesign(path, page, items_line, header):
 wg = J / 'ui/mobile/main/component/WireGuardPage.kt'
 redesign(wg, 'WireGuardPage', 'items(list', '''        item {
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            SubscriptionBox(fa, adding, { adding = false }, { picker.launch(arrayOf("*/*")) }) { list = files(context) }
+            SubscriptionBox(fa, subsState, group, loose, { pick(it) }, adding, { adding = false }, { pick(-1); picker.launch(arrayOf("*/*")) }) { list = files(context) }
         }
 ''')
 s = wg.read_text(encoding='utf-8')
+assert s.count('        items(list, key') == 1
+s = s.replace('        items(list, key', '        items(shown, key')
+old = '    var adding by remember { mutableStateOf(false) }\n'
+assert s.count(old) == 1
+s = s.replace(old, old + '''    val subsState = remember { mutableStateOf(loadSubs(context)) }
+    var groupPick by remember { mutableIntStateOf(subPrefs(context).getInt("group", -1)) }
+    fun pick(g: Int) { groupPick = g; subPrefs(context).edit().putInt("group", g).apply() }
+    val ids = subsState.value.map { it.getInt("id") }
+    val loose = list.filter { f -> ids.none { f.name.startsWith("s${it}_") } }
+    val keys = if (loose.isEmpty()) ids else ids + -1
+    val group = if (groupPick in keys) groupPick else keys.firstOrNull() ?: -1
+    val shown = if (group == -1) loose else list.filter { it.name.startsWith("s${group}_") }
+''')
 a = s.index('private fun SubscriptionBox(')
 z = s.index('\n}\n', a) + 3
 box = s[a:z]
 box = box.replace('private fun SubscriptionBox(fa: Boolean, onUpdated: () -> Unit) {',
-    'private fun SubscriptionBox(fa: Boolean, adding: Boolean, onClose: () -> Unit, onFile: () -> Unit, onUpdated: () -> Unit) {')
+    'private fun SubscriptionBox(fa: Boolean, subsState: androidx.compose.runtime.MutableState<List<org.json.JSONObject>>, group: Int, loose: List<File>, onPick: (Int) -> Unit, adding: Boolean, onClose: () -> Unit, onFile: () -> Unit, onUpdated: () -> Unit) {')
+old = '    var subs by remember { mutableStateOf(loadSubs(context)) }\n'
+assert old in box
+box = box.replace(old, '    var subs by subsState\n')
 box = box.replace('    var url by remember { mutableStateOf("") }\n', '')
 save = 'subs = subs.sortedBy { it.getInt("id") }\n'
 assert save in box
 box = box.replace(save, save + '                    sub.put("time", java.text.SimpleDateFormat("HH:mm", java.util.Locale.US).format(java.util.Date()))\n')
 ui = box.index('    subs.forEach { WgUsageCard(') if '    subs.forEach { WgUsageCard(' in box else box.index('    Column(Modifier.fillMaxWidth().padding(top = 8.dp).glass(')
-box = box[:ui] + '''    subs.forEach { sub ->
+box = box[:ui] + '''    val chips = subs.map { it.getInt("id").toString() to it.getString("name") } +
+        if (loose.isEmpty()) emptyList<Pair<String, String>>() else listOf("-1" to if (fa) "فایل‌ها" else "Files")
+    com.v2ray.ang.openvpn.GroupChips(chips, group.toString()) { onPick(it.toInt()) }
+    subs.filter { it.getInt("id") == group }.forEach { sub ->
         val time = sub.optString("time")
         val note = listOf(if (time.isEmpty()) "" else (if (fa) "آپدیت: " else "Updated: ") + time, sub.optString("info"))
             .filter { it.isNotBlank() }.joinToString("\\n")
@@ -1108,6 +1149,7 @@ box = box[:ui] + '''    subs.forEach { sub ->
             subs = subs + sub
             saveSubs(context, subs)
         }
+        onPick(sub.getInt("id"))
         refresh(listOf(sub))
     }
 }
@@ -1132,10 +1174,14 @@ redesign(J / 'openvpn/OvpnPage.kt', 'OvpnPage', 'items(files', '''        item {
                 }
             }
             if (state.startsWith("ERROR")) Text(state, color = MaterialTheme.colorScheme.error)
-            subs.forEachIndexed { i, url ->
+            GroupChips(
+                subs.map { it to URL(it).host } + if (loose.isEmpty()) emptyList<Pair<String, String>>() else listOf("" to if (fa) "فایل‌ها" else "Files"),
+                group
+            ) { pick(it) }
+            subs.filter { it == group }.forEach { url ->
                 val time = prefs.getString("time:$url", null)
                 SubCard(URL(url).host, if (time == null) "" else (if (fa) "آپدیت: " else "Updated: ") + time,
-                    prefs.getString("info:$url", "").orEmpty(), fa, busy,
+                    panelHeader(prefs.getString("info:$url", "").orEmpty()), fa, busy,
                     onUpdate = { update(listOf(url)) },
                     onDelete = {
                         dir.listFiles()?.filter { it.name.startsWith("${groupOf(url)}__") }?.forEach { it.delete() }
@@ -1143,19 +1189,56 @@ redesign(J / 'openvpn/OvpnPage.kt', 'OvpnPage', 'items(files', '''        item {
                         subs = links()
                         files = list()
                     },
-                    extra = { if (i == 0) login() })
+                    extra = login)
             }
-            if (subs.isEmpty()) login()
+            if (group.isEmpty()) login()
             if (busy) Text(if (fa) "در حال دریافت…" else "Updating…")
             if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
             if (adding) AddSheet(
                 if (fa) "افزودن به OpenVPN" else "Add to OpenVPN", ".ovpn", fa, busy,
-                { adding = false }, { picker.launch(arrayOf("*/*")) }
+                { adding = false }, { pick(""); picker.launch(arrayOf("*/*")) }
             ) { url ->
                 prefs.edit().putStringSet("subs", links().toSet() + url).apply()
                 subs = links()
+                pick(url)
                 update(listOf(url))
             }
         }
 ''')
+ovp = J / 'openvpn/OvpnPage.kt'
+s = ovp.read_text(encoding='utf-8')
+assert s.count('        items(files, key') == 1
+s = s.replace('        items(files, key', '        items(shown, key')
+old = '    var adding by remember { mutableStateOf(false) }\n'
+assert s.count(old) == 1
+s = s.replace(old, old + '''    var groupPick by remember { mutableStateOf(prefs.getString("group", "").orEmpty()) }
+    fun pick(g: String) { groupPick = g; prefs.edit().putString("group", g).apply() }
+    val loose = files.filter { f -> subs.none { f.name.startsWith(groupOf(it) + "__") } }
+    val keys = if (loose.isEmpty()) subs else subs + ""
+    val group = if (groupPick in keys) groupPick else keys.firstOrNull().orEmpty()
+    val shown = if (group.isEmpty()) loose else files.filter { it.name.startsWith(groupOf(group) + "__") }
+''')
+s += '''
+// The panel page gives "left|total|yyyy-MM-dd"; SubCard reads key=value pairs
+private fun panelHeader(info: String): String {
+    val p = info.split('|')
+    if (p.size < 3) return ""
+    val end = runCatching { java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).parse(p[2])?.time?.div(1000) }.getOrNull()
+    return listOfNotNull(
+        p[0].toLongOrNull()?.let { "left=$it" },
+        p[1].toLongOrNull()?.let { "total=$it" },
+        end?.let { "expire=$it" }
+    ).joinToString(";")
+}
+'''
+ovp.write_text(s, encoding='utf-8')
 print('new subscription UI added')
+
+# The notification bird spans x 8..196 and y 4..106 of a 200x200 canvas: move it to the middle
+for name in ('ic_stat_name', 'ic_stat_proxy', 'ic_stat_direct'):
+    p = root / 'src/main/res/drawable' / (name + '.xml')
+    s = p.read_text(encoding='utf-8')
+    assert '<path ' in s and '"/>\n</vector>' in s, name
+    s = s.replace('<path ', '<group android:translateX="-2" android:translateY="45">\n    <path ', 1)
+    p.write_text(s.replace('"/>\n</vector>', '"/>\n    </group>\n</vector>'), encoding='utf-8')
+print('notification bird centred')
