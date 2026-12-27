@@ -3269,6 +3269,54 @@ private fun updateSub('''),
     ('val items = parseSub(body).mapIndexedNotNull', 'val items = (panel?.second ?: parseSub(body)).mapIndexedNotNull'),
     ('val scheme = raw.substringBefore("://").lowercase()',
      'require(raw.isNotEmpty()) { "download failed" }\n                val scheme = raw.substringBefore("://").lowercase()'),
+    # panel files start with a "# name" comment, so "[Interface]" is not the first thing in them
+    ('val conf = if (raw.startsWith("[")) raw else {', 'val conf = if (raw.contains("[Interface]", ignoreCase = true)) raw else {'),
+    # never print a whole config (it holds the private key) in an error
+    ('{ "$scheme://" }', '{ "unknown format" }'),
+    ('skipped.add("$title (${e.message ?: e.javaClass.simpleName})")', 'skipped.add("$title (${(e.message ?: e.javaClass.simpleName).take(60)})")'),
+    # the server's own usage header knows the expiry date; the page is only the fallback
+    ('else panel.first to ""', 'else (runCatching { fetchSub(sub.getString("url")).first }.getOrNull() ?: panel.first) to ""'),
+    ('return usageText(header, fa) + "\\n" + count + lost',
+     'sub.put("usage", header ?: "")\n        return (if (header == null) usageText(null, fa) + "\\n" else "") + count + lost'),
+    ('    Column(Modifier.fillMaxWidth().padding(top = 8.dp).glass(RoundedCornerShape(24.dp)).padding(14.dp)) {\n        if (error.isNotEmpty())',
+     '    subs.forEach { WgUsageCard(it.optString("usage"), fa) }\n    Column(Modifier.fillMaxWidth().padding(top = 8.dp).glass(RoundedCornerShape(24.dp)).padding(14.dp)) {\n        if (error.isNotEmpty())'),
+    ('@Composable\nprivate fun SubscriptionBox(', r'''@Composable
+private fun WgUsageCard(header: String, fa: Boolean) {
+    val v = header.split(';').mapNotNull {
+        val p = it.split('=')
+        if (p.size == 2) p[1].trim().toDoubleOrNull()?.let { n -> p[0].trim().lowercase() to n } else null
+    }.toMap()
+    if (v.isEmpty()) return
+    val total = v["total"] ?: 0.0
+    val used = (v["upload"] ?: 0.0) + (v["download"] ?: 0.0)
+    val expire = v["expire"] ?: 0.0
+    fun gb(bytes: Double) = String.format(java.util.Locale.US, "%.1f GB", bytes / 1073741824.0)
+    val unlimited = if (fa) "نامحدود" else "Unlimited"
+    val days = kotlin.math.ceil((expire - System.currentTimeMillis() / 1000.0) / 86400).toInt().coerceAtLeast(0)
+    Column(Modifier.fillMaxWidth().padding(top = 8.dp).glass(RoundedCornerShape(24.dp)).padding(18.dp)) {
+        Row(Modifier.fillMaxWidth()) {
+            Column(Modifier.weight(1f)) {
+                Text(if (fa) "حجم باقی‌مانده" else "Data left", style = MaterialTheme.typography.bodySmall)
+                Text(if (total > 0) gb((total - used).coerceAtLeast(0.0)) else unlimited, style = MaterialTheme.typography.headlineSmall)
+            }
+            Column(horizontalAlignment = Alignment.End) {
+                Text(if (fa) "زمان باقی‌مانده" else "Time left", style = MaterialTheme.typography.bodySmall)
+                Text(if (expire <= 0) unlimited else if (fa) "$days روز" else "$days days", style = MaterialTheme.typography.headlineSmall)
+            }
+        }
+        if (total > 0) {
+            LinearProgressIndicator(
+                progress = { (used / total).toFloat().coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                color = androidx.compose.ui.graphics.Color(0xFFD7192A)
+            )
+            Text((if (fa) "مصرف‌شده: " else "Used: ") + gb(used) + " / " + gb(total), style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+private fun SubscriptionBox('''),
 ]:
     assert old in s, old
     s = s.replace(old, new, 1)
