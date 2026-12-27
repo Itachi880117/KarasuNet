@@ -263,6 +263,13 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import java.net.InetAddress
 import kotlin.concurrent.thread
 
+// Called when V2Ray or WireGuard takes over
+fun stopOpenVpn(context: android.content.Context) {
+    if (OvpnService.running) {
+        context.startService(Intent(context, OvpnService::class.java).setAction(OvpnService.ACTION_STOP))
+    }
+}
+
 class OvpnService : VpnService() {
     companion object {
         const val ACTION_STOP = "com.v2ray.ang.openvpn.STOP"
@@ -292,7 +299,11 @@ class OvpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP || intent?.getStringExtra("config") == null) {
             next = null
-            if (running) halt(generation) else stopSelf()
+            state.value = "DISCONNECTED"
+            if (running) {
+                cancelled = true
+                halt(generation)
+            } else stopSelf()
             return START_NOT_STICKY
         }
         startForeground(7301, notification())
@@ -321,6 +332,7 @@ class OvpnService : VpnService() {
         state.value = "CONNECTING"
         activeFile.value = intent.getStringExtra("file").orEmpty()
         LauncherManager.stopService(this) // only one VPN can be active
+        com.v2ray.ang.ui.mobile.main.component.stopWireGuard(this)
         // short poll timeout so a second remote (TCP) is tried within the 10 seconds
         val config = intent.getStringExtra("config").orEmpty() + "\nserver-poll-timeout 4\n"
         val user = intent.getStringExtra("user").orEmpty()
@@ -366,7 +378,8 @@ class OvpnService : VpnService() {
             NotificationChannel("openvpn", "OpenVPN", NotificationManager.IMPORTANCE_LOW)
         )
         return Notification.Builder(this, "openvpn")
-            .setSmallIcon(R.drawable.ic_routing_24dp)
+            .setSmallIcon(R.drawable.ic_stat_name)
+            .setLargeIcon(android.graphics.Bitmap.createScaledBitmap(android.graphics.BitmapFactory.decodeResource(resources, R.drawable.karasu_logo), 192, 192, true))
             .setContentTitle("KarasuNet OpenVPN")
             .build()
     }
@@ -881,4 +894,8 @@ sub(bar, 'val wireGuard = serverType == 1', 'val wireGuard = serverType != 0')
 sub(bar, 'if (wireGuard) TunnelStatus.label("WireGuard", wgState, fa)',
     'if (wireGuard) TunnelStatus.label(if (serverType == 2) "OpenVPN" else "WireGuard", if (serverType == 2) ovpnState else wgState, fa)')
 sub(bar, '    val wireGuard = serverType != 0', '    val ovpnState = com.v2ray.ang.openvpn.OvpnService.state.collectAsState().value\n    val wireGuard = serverType != 0')
+# WireGuard and V2Ray switch OpenVPN off when they start
+sub(J / 'ui/mobile/main/component/WireGuardPage.kt', '        if (up) {\n            val config', '        if (up) {\n            com.v2ray.ang.openvpn.stopOpenVpn(c)\n            val config')
+sub(J / 'core/LauncherManager.kt', 'private fun startContextService(context: Context) {\n',
+    'private fun startContextService(context: Context) {\n        com.v2ray.ang.openvpn.stopOpenVpn(context)\n')
 print('OpenVPN added')

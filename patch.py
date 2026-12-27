@@ -3423,3 +3423,45 @@ for old, new in [
     s = s.replace(old, new, 1)
 p.write_text(s, encoding='utf-8')
 print('tunnel status added')
+
+# Crow icon in notifications, and only one of V2Ray / WireGuard / OpenVPN on at a time
+import re
+app = pathlib.Path(sys.argv[1]) / 'V2rayNG/app/src/main'
+res, java = app / 'res', app / 'java/com/v2ray/ang'
+
+def edit(path, old, new):
+    s = path.read_text(encoding='utf-8')
+    assert old in s, (path.name, old)
+    path.write_text(s.replace(old, new, 1), encoding='utf-8')
+
+# status-bar icons must be one-colour shapes, so this is the crow's silhouette
+crow = re.search(r'BAR_CROW = "([^"]+)"', (java / 'ui/mobile/main/component/MainBottomBar.kt').read_text(encoding='utf-8')).group(1)
+vector = ('<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" '
+          'android:viewportWidth="200" android:viewportHeight="200">\n'
+          '    <path android:fillColor="#FFFFFFFF" android:pathData="' + crow + '"/>\n</vector>\n')
+for name in ('ic_stat_name', 'ic_stat_proxy', 'ic_stat_direct'):
+    for png in res.glob('drawable-*/' + name + '.png'):
+        png.unlink()
+    (res / 'drawable').mkdir(exist_ok=True)
+    (res / 'drawable' / (name + '.xml')).write_text(vector, encoding='utf-8')
+
+# the coloured logo is shown beside the text
+LOGO = 'android.graphics.Bitmap.createScaledBitmap(android.graphics.BitmapFactory.decodeResource({0}.resources, com.v2ray.ang.R.drawable.karasu_logo), 192, 192, true)'
+edit(java / 'handler/NotificationManager.kt', '.setSmallIcon(R.drawable.ic_stat_name)',
+     '.setSmallIcon(R.drawable.ic_stat_name)\n            .setLargeIcon(' + LOGO.format('service') + ')')
+tunnel = java / 'ui/mobile/main/component/TunnelStatus.kt'
+edit(tunnel, '.setSmallIcon(com.v2ray.ang.R.drawable.ic_routing_24dp)',
+     '.setSmallIcon(com.v2ray.ang.R.drawable.ic_stat_name)\n                .setLargeIcon(' + LOGO.format('app') + ')')
+
+wg = java / 'ui/mobile/main/component/WireGuardPage.kt'
+edit(wg, 'private object Wg {', '''fun stopWireGuard(c: Context) {
+    val app = c.applicationContext
+    kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+        runCatching { Wg.set(app, File(""), false) }
+    }
+}
+
+private object Wg {''')
+edit(java / 'core/LauncherManager.kt', 'private fun startContextService(context: Context) {\n',
+     'private fun startContextService(context: Context) {\n        com.v2ray.ang.ui.mobile.main.component.stopWireGuard(context)\n')
+print('icons and single tunnel added')
