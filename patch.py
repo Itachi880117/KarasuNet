@@ -3322,3 +3322,104 @@ private fun SubscriptionBox('''),
     s = s.replace(old, new, 1)
 p.write_text(s, encoding='utf-8')
 print('wireguard panel added')
+
+# Real connection status for the tunnels: "connected" means the server answered
+main = pathlib.Path(sys.argv[1]) / 'V2rayNG/app/src/main/java/com/v2ray/ang/ui/mobile/main/component'
+(main / 'TunnelStatus.kt').write_text('''package com.v2ray.ang.ui.mobile.main.component
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import android.widget.Toast
+import kotlinx.coroutines.flow.MutableStateFlow
+
+object TunnelStatus {
+    val wireGuard = MutableStateFlow("")
+
+    fun label(name: String, state: String, fa: Boolean): String = name + ": " + when (state) {
+        "CONNECTING", "RECONNECTING" -> if (fa) "در حال اتصال…" else "Connecting…"
+        "CONNECTED" -> if (fa) "متصل" else "Connected"
+        else -> if (fa) "قطع" else "Disconnected"
+    }
+
+    fun failed(context: Context, name: String) {
+        val app = context.applicationContext
+        // the language chosen inside the app, not only the phone's
+        val fa = com.v2ray.ang.handler.AppLocaleManager.localizedContext(app).resources.configuration.locales[0].language == "fa"
+        val text = if (fa) "$name وصل نشد" else "$name could not connect"
+        val manager = app.getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(NotificationChannel("tunnel_failed", "Connection errors", NotificationManager.IMPORTANCE_HIGH))
+        manager.notify(
+            7302,
+            Notification.Builder(app, "tunnel_failed")
+                .setSmallIcon(com.v2ray.ang.R.drawable.ic_routing_24dp)
+                .setContentTitle("KarasuNet")
+                .setContentText(text)
+                .setAutoCancel(true)
+                .build()
+        )
+        Handler(Looper.getMainLooper()).post { Toast.makeText(app, text, Toast.LENGTH_LONG).show() }
+    }
+}
+''', encoding='utf-8')
+
+p = main / 'WireGuardPage.kt'
+s = p.read_text(encoding='utf-8')
+for old, new in [
+    ('private object Wg {\n', '''private object Wg {
+    private val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
+
+    // Off again after 10 seconds without a single byte from the server
+    private fun watch(c: Context, tunnel: WgTunnel) = scope.launch {
+        var waited = 0
+        while (active === tunnel) {
+            val up = runCatching { backend(c).getState(tunnel) == Tunnel.State.UP }.getOrDefault(false)
+            if (!up) break
+            if (TunnelStatus.wireGuard.value == "CONNECTING") {
+                if (runCatching { backend(c).getStatistics(tunnel).totalRx() }.getOrDefault(0L) > 0L) {
+                    TunnelStatus.wireGuard.value = "CONNECTED"
+                } else if (waited >= 10_000) {
+                    if (active === tunnel) {
+                        runCatching { backend(c).setState(tunnel, Tunnel.State.DOWN, null) }
+                        active = null
+                        TunnelStatus.wireGuard.value = ""
+                        TunnelStatus.failed(c, "WireGuard")
+                    }
+                    return@launch
+                }
+            }
+            kotlinx.coroutines.delay(500)
+            waited += 500
+        }
+        if (active === tunnel) TunnelStatus.wireGuard.value = ""
+    }
+
+'''),
+    ('        active = null\n        if (up) {', '        active = null\n        TunnelStatus.wireGuard.value = ""\n        if (up) {'),
+    ('            active = named\n', '            active = named\n            TunnelStatus.wireGuard.value = "CONNECTING"\n            watch(c.applicationContext, named)\n'),
+    ('    var error by remember { mutableStateOf<String?>(null) }\n    var pending', '''    var error by remember { mutableStateOf<String?>(null) }
+    val tunnelState by TunnelStatus.wireGuard.collectAsState()
+    androidx.compose.runtime.LaunchedEffect(tunnelState) { active = Wg.activeName(context) }
+    var pending'''),
+    ('package com.v2ray.ang.ui.mobile.main.component\n', 'package com.v2ray.ang.ui.mobile.main.component\n\nimport androidx.compose.runtime.collectAsState\n'),
+]:
+    assert old in s, old
+    s = s.replace(old, new, 1)
+p.write_text(s, encoding='utf-8')
+
+p = main / 'MainBottomBar.kt'
+s = p.read_text(encoding='utf-8')
+for old, new in [
+    ('if (wireGuard) "WireGuard"', 'if (wireGuard) TunnelStatus.label("WireGuard", wgState, fa)'),
+    ('    val wireGuard = serverType == 1', '    val wgState = TunnelStatus.wireGuard.collectAsState().value\n    val wireGuard = serverType == 1'),
+    ('package com.v2ray.ang.ui.mobile.main.component\n', 'package com.v2ray.ang.ui.mobile.main.component\n\nimport androidx.compose.runtime.collectAsState\n'),
+]:
+    assert old in s, old
+    if old.startswith('package') and new.split('\n\n')[1] in s:
+        continue
+    s = s.replace(old, new, 1)
+p.write_text(s, encoding='utf-8')
+print('tunnel status added')

@@ -252,10 +252,13 @@ import android.app.NotificationManager
 import android.content.Intent
 import android.net.IpPrefix
 import android.net.VpnService
+import android.os.Handler
+import android.os.Looper
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import com.v2ray.ang.R
 import com.v2ray.ang.core.LauncherManager
+import com.v2ray.ang.ui.mobile.main.component.TunnelStatus
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.net.InetAddress
 import kotlin.concurrent.thread
@@ -271,38 +274,87 @@ class OvpnService : VpnService() {
     }
 
     private var builder: Builder? = null
+    private val handler = Handler(Looper.getMainLooper())
+    private var next: Intent? = null
+    private var generation = 0
+
+    @Volatile
+    private var cancelled = false
 
     private external fun nativeConnect(config: String, user: String, pass: String)
     private external fun nativeStop()
 
+    override fun onCreate() {
+        super.onCreate()
+        System.loadLibrary("karasuovpn")
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val config = intent?.getStringExtra("config")
-        if (intent?.action == ACTION_STOP || config == null) {
-            if (running) nativeStop() else stopSelf()
+        if (intent?.action == ACTION_STOP || intent?.getStringExtra("config") == null) {
+            next = null
+            if (running) halt(generation) else stopSelf()
             return START_NOT_STICKY
         }
-        if (running) return START_NOT_STICKY
-        running = true
         startForeground(7301, notification())
+        if (running) {
+            // switch servers: close this tunnel, then open the chosen one
+            next = intent
+            activeFile.value = intent.getStringExtra("file").orEmpty()
+            state.value = "CONNECTING"
+            halt(generation)
+        } else connect(intent)
+        return START_NOT_STICKY
+    }
+
+    // repeated because a stop that arrives before the native client exists is lost
+    private fun halt(session: Int) {
+        if (!running || session != generation) return
+        cancelled = true
+        nativeStop()
+        handler.postDelayed({ halt(session) }, 500)
+    }
+
+    private fun connect(intent: Intent) {
+        val session = ++generation
+        running = true
+        cancelled = false
         state.value = "CONNECTING"
         activeFile.value = intent.getStringExtra("file").orEmpty()
         LauncherManager.stopService(this) // only one VPN can be active
+        // short poll timeout so a second remote (TCP) is tried within the 10 seconds
+        val config = intent.getStringExtra("config").orEmpty() + "\nserver-poll-timeout 4\n"
         val user = intent.getStringExtra("user").orEmpty()
         val pass = intent.getStringExtra("pass").orEmpty()
+        var timedOut = false
+        handler.postDelayed({
+            if (session == generation && running && !cancelled && state.value != "CONNECTED") {
+                timedOut = true
+                halt(session)
+            }
+        }, 10_000)
         thread(name = "openvpn") {
+            var crash: String? = null
             try {
-                System.loadLibrary("karasuovpn")
-                Thread.sleep(800) // let the V2Ray tunnel close first
-                nativeConnect(config, user, pass)
+                Thread.sleep(800) // let the previous tunnel close first
+                if (!cancelled) nativeConnect(config, user, pass)
             } catch (e: Throwable) {
-                state.value = "ERROR ${e.message}"
-            } finally {
+                crash = e.message
+            }
+            handler.post {
                 running = false
-                if (state.value == "CONNECTED" || state.value == "CONNECTING") state.value = "DISCONNECTED"
-                stopSelf()
+                val following = next
+                next = null
+                if (following != null) {
+                    connect(following)
+                } else {
+                    val failed = timedOut || (!cancelled && (crash != null || state.value == "CONNECTING" || state.value.startsWith("ERROR")))
+                    if (failed) TunnelStatus.failed(this, "OpenVPN")
+                    // keep the server's reason (for example AUTH_FAILED) visible on the page
+                    if (!failed || !state.value.startsWith("ERROR")) state.value = "DISCONNECTED"
+                    stopSelf()
+                }
             }
         }
-        return START_NOT_STICKY
     }
 
     override fun onRevoke() {
@@ -321,6 +373,7 @@ class OvpnService : VpnService() {
 
     // Called from native code
     fun onEvent(name: String, info: String, fatal: Boolean) {
+        if (cancelled) return
         if (fatal) state.value = "ERROR $name $info"
         else if (name == "CONNECTED" || name == "RECONNECTING" || name == "DISCONNECTED") state.value = name
     }
@@ -780,8 +833,7 @@ internal fun OvpnPage(bottom: Dp) {
                     file.delete()
                     files = list()
                 }) { Text(if (fa) "حذف" else "Delete") }
-                // one tunnel at a time: turn the active one off before choosing another
-                Switch(checked = on, enabled = on || !active, onCheckedChange = { up ->
+                Switch(checked = on, onCheckedChange = { up ->
                     if (up) {
                         val ask = VpnService.prepare(context)
                         if (ask != null) {
@@ -826,5 +878,7 @@ sub(main / 'MainScreen.kt', 'if (serverType == 1) {', """if (serverType == 2) {
                         } else if (serverType == 1) {""")
 bar = main / 'MainBottomBar.kt'
 sub(bar, 'val wireGuard = serverType == 1', 'val wireGuard = serverType != 0')
-sub(bar, 'if (wireGuard) "WireGuard"', 'if (wireGuard) (if (serverType == 2) "OpenVPN" else "WireGuard")')
+sub(bar, 'if (wireGuard) TunnelStatus.label("WireGuard", wgState, fa)',
+    'if (wireGuard) TunnelStatus.label(if (serverType == 2) "OpenVPN" else "WireGuard", if (serverType == 2) ovpnState else wgState, fa)')
+sub(bar, '    val wireGuard = serverType != 0', '    val ovpnState = com.v2ray.ang.openvpn.OvpnService.state.collectAsState().value\n    val wireGuard = serverType != 0')
 print('OpenVPN added')
